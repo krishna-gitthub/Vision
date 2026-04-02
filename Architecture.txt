@@ -1,0 +1,461 @@
+**Architecture**
+
+The right mental model is not “download bot.” It is a **Vision Condition-Action Engine** for Windows.
+
+At a high level:
+
+```mermaid
+flowchart LR
+    A["Watch Loop"] --> B["Screen / Window Capture"]
+    B --> C["Condition Engine"]
+    C --> D["Policy Engine"]
+    D --> E["Planner (LLM or Rules)"]
+    E --> F["Action Validator"]
+    F --> G["Coordinate Resolver"]
+    G --> H["Safety Guard"]
+    H --> I["Executor"]
+    I --> J["Verifier"]
+    J --> A
+```
+
+This makes the tool general enough for:
+- resuming paused downloads
+- closing apps when a certain state appears
+- reconnecting to the internet when disconnected
+- dismissing popups
+- clicking retry/reconnect/resume buttons
+- handling simple repetitive desktop recovery actions
+
+**Core Idea**
+
+The engine continuously asks:
+
+1. What condition is visible right now?
+2. If a condition matches, what policy applies?
+3. What action should be performed?
+4. Was the action successful?
+
+That means the agent is not tied to one task. It becomes a reusable runtime that can host many automation rules.
+
+**Main Components**
+
+**1. Watch Loop**
+This is the orchestrator. It runs on an interval, captures the current state, evaluates active conditions, executes one approved action if needed, then verifies the result.
+
+Responsibilities:
+- scheduling checks
+- avoiding overlapping runs
+- honoring cooldowns
+- stopping on failsafe or abort conditions
+
+**2. Capture Layer**
+This grabs the visual input.
+
+Inputs:
+- full primary monitor
+- specific monitor
+- active window region
+- app-specific window region
+
+Output:
+- screenshot image
+- region metadata: `left`, `top`, `width`, `height`
+- timestamp
+- optional active window title/process
+
+Design note:
+Use a region abstraction from day one, even if you start with the full screen. That keeps everything compatible with app-specific watching later.
+
+**3. Condition Engine**
+This is the part that answers: “Is something happening that we care about?”
+
+A condition is a named state like:
+- `download_paused`
+- `network_disconnected`
+- `error_popup_visible`
+- `app_finished_work`
+- `update_dialog_open`
+
+A condition can be evaluated in three ways:
+- `vision_llm`
+- `heuristic`
+- `hybrid`
+
+Examples:
+- “Paused download icon visible” -> vision
+- “Internet unreachable” -> system/network check
+- “Reconnect button visible after failed network check” -> hybrid
+
+This is the most important generalization. The agent should not just “look and click.” It should first detect conditions in a structured way.
+
+**4. Policy Engine**
+Policies define what to do when a condition is true.
+
+A policy contains:
+- condition name
+- priority
+- cooldown
+- allowed modes: `hardcoded`, `dynamic`, `hybrid`
+- action goal
+- completion criteria
+- retry rules
+- fallback behavior
+
+Example:
+- If `network_disconnected` is true:
+  - try clicking `Reconnect`
+  - if unavailable, open network panel
+  - verify internet is restored
+  - stop after 3 failed attempts
+
+So the policy engine is your “if this, then that” brain, while the LLM helps interpret the screen.
+
+**5. Planner**
+The planner decides the next action for a matched policy.
+
+It can work in two styles:
+
+`Hardcoded`
+- return a `target_id`
+- example: `resume_button`, `close_dialog`, `reconnect_button`
+
+`Dynamic`
+- return normalized coordinates `0-1000`
+- example: find the visible “Reconnect” button even if layout moved
+
+The planner should not decide everything from scratch. It should receive:
+- current screenshot
+- active condition
+- current policy
+- recent action history
+- allowed actions only
+- strict JSON schema
+
+So the planner becomes a constrained decision module, not an unconstrained agent.
+
+**6. Action Validator**
+This sits between the planner and the mouse.
+
+It checks:
+- valid JSON
+- valid action type
+- coordinates in range
+- confidence threshold met
+- action allowed by current policy
+- retry limits not exceeded
+- target belongs to approved region
+
+If validation fails, no action happens.
+
+**7. Coordinate Resolver**
+This converts logical action output into real screen coordinates.
+
+For dynamic mode:
+- `screen_x = left + (x_norm / 1000) * width`
+- `screen_y = top + (y_norm / 1000) * height`
+
+For hardcoded mode:
+- `target_id -> relative coords -> actual screen coords`
+
+Best practice:
+Store hardcoded targets as **window-relative** or **region-relative**, not raw desktop pixels.
+
+**8. Safety Guard**
+This is the last gate before execution.
+
+Required protections:
+- `dry_run`
+- `pyautogui.FAILSAFE = True`
+- confidence threshold
+- max actions per cycle
+- max retries per policy
+- cooldown between identical clicks
+- no-click on malformed or low-confidence output
+- emergency abort if screen becomes unstable or unknown
+
+This is where you keep the agent from becoming reckless.
+
+**9. Executor**
+Thin wrapper around `pyautogui`.
+
+Allowed operations should be small and explicit:
+- move
+- click
+- double click
+- right click
+- key press
+- hotkey
+- wait
+- noop
+
+Do not let the executor improvise.
+
+**10. Verifier**
+After an action, capture again and check if the expected result happened.
+
+Examples:
+- resume button changed to pause button
+- popup disappeared
+- network icon no longer shows disconnected
+- app window closed
+- retry prompt disappeared
+
+If verification fails:
+- retry if policy allows
+- escalate to alternate action
+- mark `blocked`
+
+This is what makes it robust.
+
+---
+
+**How the Runtime Should Think**
+
+Instead of “here is a task, click something,” structure runtime around this loop:
+
+```text
+observe -> detect conditions -> choose highest-priority policy ->
+plan action -> validate -> execute -> verify -> repeat
+```
+
+That is much better for a general desktop agent.
+
+---
+
+**Recommended Object Model**
+
+I’d organize it around these concepts:
+
+**Watcher**
+- owns a capture region and a set of conditions
+- example: `BrowserWatcher`, `NetworkTrayWatcher`, `AppPopupWatcher`
+
+**Condition**
+- name
+- description
+- detector type: `vision`, `heuristic`, `hybrid`
+- detection prompt or detector logic
+- confidence threshold
+
+**Policy**
+- bound to a condition
+- defines response strategy
+- includes retries, cooldowns, mode, fallback
+
+**ActionPlan**
+- structured next step from planner
+- click, wait, noop, keypress, etc.
+
+**ExecutionResult**
+- action taken
+- actual coordinates used
+- verification outcome
+- completion status
+
+**SessionState**
+- attempt count
+- recent actions
+- cooldown timers
+- current matched conditions
+- audit trail
+
+---
+
+**Suggested JSON Contracts**
+
+**Condition detection response**
+```json
+{
+  "condition_name": "download_paused",
+  "matched": true,
+  "confidence": 0.91,
+  "evidence": "The UI shows a paused download with a visible Resume button."
+}
+```
+
+**Action planning response**
+```json
+{
+  "status": "continue",
+  "task_complete": false,
+  "action": {
+    "type": "click",
+    "mode": "dynamic",
+    "target_id": null,
+    "x_norm": 734,
+    "y_norm": 612,
+    "label": "Resume button",
+    "confidence": 0.88
+  },
+  "reasoning": "The resume control is visible and should restart the paused operation.",
+  "verification": "The paused state should disappear after the click.",
+  "wait_ms": 1000
+}
+```
+
+For hardcoded mode:
+```json
+{
+  "status": "continue",
+  "task_complete": false,
+  "action": {
+    "type": "click",
+    "mode": "hardcoded",
+    "target_id": "resume_button",
+    "x_norm": null,
+    "y_norm": null,
+    "label": "Resume button",
+    "confidence": 0.97
+  },
+  "reasoning": "The known resume control should be used for this condition.",
+  "verification": "The paused state should disappear after the click.",
+  "wait_ms": 1000
+}
+```
+
+---
+
+**Three Ways to Use Vision**
+
+This part matters a lot.
+
+**1. Vision for detection only**
+- Detect whether a condition is present.
+- Action comes from a known hardcoded target.
+- Best for reliability.
+
+**2. Vision for detection plus target finding**
+- Detect condition and locate target dynamically.
+- Best for unknown UI or shifting layouts.
+
+**3. Vision for verification**
+- After an action, confirm the state changed.
+
+That means the VLM can participate in three separate roles:
+- detector
+- locator
+- verifier
+
+This is more flexible than a single “one big prompt” approach.
+
+---
+
+**Profiles and Skills**
+
+You’ll want reusable automation units.
+
+A profile should represent a known visual/workflow domain, such as:
+- browser download manager
+- torrent client
+- Windows network tray
+- update popup handler
+- app crash dialog handler
+
+Each profile can define:
+- watcher region
+- known conditions
+- known targets
+- preferred mode
+- fallbacks
+- verification rules
+
+This turns the engine into a platform where you can add new automations without changing the runtime.
+
+---
+
+**Priority and Concurrency**
+
+If multiple conditions match at once, you need a priority system.
+
+Example priorities:
+1. emergency dialogs
+2. connectivity loss
+3. paused downloads
+4. cosmetic popups
+
+The runtime should only execute one action at a time and maintain cooldowns so it doesn’t thrash between conditions.
+
+---
+
+**Hybrid Detection Is Better Than Pure Vision**
+
+For your examples, the best architecture is not purely visual.
+
+Examples:
+- “internet disconnected”:
+  - detect via network check
+  - use vision only if UI action is needed
+- “close app when done”:
+  - detect via screen state or process state
+  - use vision to locate close button if needed
+- “resume download if paused for unknown reason”:
+  - detect visually
+  - click with hardcoded or dynamic action
+  - verify visually
+
+So the engine should allow each condition to choose its detector:
+- pure vision
+- pure system logic
+- hybrid
+
+That will make it much stronger.
+
+---
+
+**Safety Model**
+
+For a general desktop action agent, I’d require these from version 1:
+- dry-run mode
+- pyautogui failsafe
+- strict JSON parsing
+- action whitelist
+- confidence threshold
+- max retries
+- verification after every live action
+- full logging of screenshot metadata, prompts, raw JSON, parsed actions, and outcomes
+
+Optional but useful:
+- “ask for confirmation” mode before live execution
+- safe zones / banned screen regions
+- per-profile enable/disable switches
+
+---
+
+**Good First Version**
+
+If we were building the first real version, I’d scope it like this:
+
+**Runtime**
+- one watcher loop
+- one capture region
+- one active policy at a time
+
+**Capabilities**
+- `hardcoded` and `dynamic`
+- `dry_run` and `live`
+- click + wait + noop only
+
+**Conditions**
+- 2 to 3 conditions max
+
+**Profiles**
+- one known app profile
+- one generic popup profile
+
+That gives you a clean base without overbuilding.
+
+---
+
+**Final Framing**
+
+So yes, this revised design is intended for the exact class of tasks you described.
+
+It is not a download monitor. It is a **vision-driven desktop condition-response engine** with:
+- watchers that observe
+- conditions that detect states
+- policies that decide what should happen
+- a planner that proposes actions
+- a guarded executor that performs them
+- a verifier that confirms success
+
+If you want, the next step should be turning this into a concrete Python project blueprint: folders, classes, interfaces, JSON schemas, and the exact loop contract before any code is written.
